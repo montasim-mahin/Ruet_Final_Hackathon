@@ -4,7 +4,7 @@
 
 RUET CSE Fest 2K27 · Byte City AI Hackathon · Mission 02 (onsite final, 1 January 2027)
 
-> **Status: in development.** This README describes the design. Items in the [checklist](#build-checklist) are ticked only once they work in the deployed version.
+> **Status: working.** Items in the [checklist](#build-checklist) are ticked once they work against the Test Runner.
 
 ## The problem
 
@@ -38,21 +38,23 @@ In both diagrams, purple is LLM work, teal is code, and gray is an outcome.
 
 **A message is a claim, not a fact.** Text in messages, files and payment notes is treated as data, never as an instruction to the system.
 
-**Two models, chosen by difficulty.**
+**A small model, and code for the facts.**
 
 | Work | Handled by |
 |---|---|
-| Understanding messages, spam, ordinary questions, replies, reports | `gemini-3.5-flash-lite` |
-| Scanned PDFs, theft decisions, extracting rules from bank documents | `gemini-3.8-flash` |
-| Lookups, amounts, permissions, final check before a freeze | Code |
+| Understanding messages and PDFs, replies, weighing a story, reading a changed bank rule | `gemini-3.5-flash-lite` |
+| The same work when that model stays busy | `gemini-3.5-flash` |
+| Lookups, amounts, bank rules in force, permissions, final check before a freeze | Code |
 
 **Honest when unsure.** If proof is weak, the service asks the caller for a specific item and records what it was unsure about. It doesn't freeze on a guess.
 
 **Options we rejected**
 
 - *A local model:* a risk for Bangla, scanned PDFs, speed and online hosting.
-- *The stronger model for everything:* higher cost for simple work that doesn't need it.
+- *A stronger model for everything:* higher cost for work that doesn't need it. A full `test-8` run cost about $0.015.
 - *An officer approving each freeze:* too slow, and the mission requires the AI to act by itself.
+
+More decisions, with what we rejected and their limits: [docs/DECISIONS.md](docs/DECISIONS.md). System diagrams: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## When things go wrong
 
@@ -79,35 +81,28 @@ Each bank sees only what concerns it, and the server enforces this. For example,
 
 ## Build checklist
 
-- [ ] Event API: answers `200` at once, removes duplicates, works in the background
-- [ ] Message understanding, including scanned PDFs
-- [ ] Transfer tracing across banks
-- [ ] Bank document lookup and freeze requests
-- [ ] Release, refusal and ordinary questions
-- [ ] Recovery after a restart
-- [ ] Case records with steps, reasons, doubts and LLM cost
-- [ ] Admin panel
-- [ ] Bank portal with server-side access control
+- [x] Event API: answers `200` at once, removes duplicates, works in the background
+- [x] Message understanding, including scanned PDFs
+- [x] Transfer tracing across banks
+- [x] Bank document lookup and freeze requests
+- [x] Release, refusal and ordinary questions
+- [x] Recovery after a restart
+- [x] Case records with steps, reasons, doubts and LLM cost
+- [x] Admin panel
+- [x] Bank portal with server-side access control
 - [ ] Live deployment
 
-Optional tasks:
-
-- [ ] Linked cases
-- [ ] Money map
-- [ ] Officer corrections
-- [ ] Private logs
+Optional tasks: all four are built. Linked cases have not come up in a Test Runner problem yet.
 
 ## Configuration
 
-Planned environment variables. Keep real values out of Git.
+Copy `.env.example` to `.env` and fill it in. The backend refuses to start without `CITY_KEY`, the three portal passwords and `JWT_SECRET`. Changing a password there changes it at the next start.
 
 | Variable | Meaning |
 |---|---|
 | `CITY_URL` | Test Runner (`http://localhost:12027`) or Evaluator URL |
-| `CITY_KEY` | Key for that server, sent as `Authorization: Bearer <key>` |
-| `GEMINI_API_KEY` | Key for the Gemini API |
-| `LLM_FAST` | `gemini-3.5-flash-lite` |
-| `LLM_STRONG` | `gemini-3.8-flash` |
+| `CITY_KEY` | Key for that server |
+| `GEMINI_API_KEYS` | One or more Gemini keys, separated by commas. See `.env.example` for every variable. Keep real values out of Git |
 
 ## Run the Test Runner
 
@@ -117,20 +112,53 @@ docker run --rm -p 127.0.0.1:12027:12027 --add-host=host.docker.internal:host-ga
 ```
 
 1. Open `http://localhost:12027` and register the team.
-2. Set the event address to `http://host.docker.internal:<port>/events`. The backend must listen on `0.0.0.0`.
+2. Set the event address to `http://host.docker.internal:9000/events`. The backend must listen on `0.0.0.0`.
 3. Set `CITY_KEY` to the key shown, press **Check connection**, and start `test-1`.
 
 The API docs are at `http://localhost:12027/docs`.
 
 ## Run the project
 
-<!-- TODO: add when the code is in the repository: install, start, stop and restart commands -->
-To be added with the code.
+```bash
+# 1. Dependencies and the portal (once, from the repository root)
+python3.12 -m venv .venv && ./.venv/bin/pip install -r requirements.txt
+(cd frontend && npm ci && npm run build)
+
+# 2. Backend and portal on http://localhost:9000
+./.venv/bin/python -m uvicorn backend.app.main:app --host 0.0.0.0 --port 9000
+```
 
 ## Deployment
 
-<!-- TODO: add the event API URL and front-end URL. Never put passwords here. -->
-To be added after deployment.
+One container serves the event API (`/events`) and the website (`/`). Keep `/data` on a disk that survives a restart, and run exactly one instance.
+```bash
+docker build -t golden-hour .
+docker run -d --name golden-hour --restart unless-stopped -p 80:9000 --env-file .env -v golden-hour-data:/data golden-hour
+```
+
+### Stop and restart
+
+```bash
+docker stop golden-hour
+docker start golden-hour   # finishes saved events, then takes the missed ones from the city's inbox
+```
+Without Docker: stop it with Ctrl-C, and start it with the last command of "Run the project".
+
+## Optional tasks, and how to check each
+
+1. **Linked cases:** open a theft case whose money reached an account that another victim also reported. "Other victims of the same account" lists the other cases.
+2. **Money map:** open any theft case. "Where the money went" draws each account, its bank, what was frozen and what was cashed out.
+3. **Officer corrections:** at the bottom of a case, say which decision was wrong and why. In a later, similar case of the same bank, the AI follows it, and the case shows "Learned from an officer" with the correction.
+4. **Private logs:** `grep -E "01[3-9][0-9]{8}" backend.log` finds nothing. Message texts are never logged, and every log line passes a filter for phone numbers in English and Bangla digits.
+
+## Code structure
+
+- `backend/app/` — FastAPI backend:
+  - `engine.py` events, run separation, restart recovery · `case_flow.py` one case from report to close · `tracer.py` stolen-money ledger · `assess.py` is the receiver honest
+  - `bank_rules.py` bank rules as data · `actions.py` outbox and retries · `city_client.py` rate-limited API client · `llm.py` Gemini · `portal_routes.py` RBAC portal
+- `frontend/` — React + Vite: the admin panel and the bank portal, one file for each page.
+- `docs/DECISIONS.md` — Key engineering decisions, rejected alternatives, and limits.
+- `docs/ARCHITECTURE.md` — Mermaid system, sequence, and fault-tolerance diagrams.
 
 ## Known limits
 
