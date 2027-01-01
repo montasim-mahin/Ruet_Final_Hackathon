@@ -26,6 +26,7 @@ def get_conn() -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA busy_timeout=10000;")
+    conn.create_function("is_test", 1, lambda run_uid: int(str(run_uid).startswith("test::")), deterministic=True)
     return conn
 
 
@@ -265,6 +266,14 @@ def init_db() -> None:
                 PRIMARY KEY(run_uid, bank)
             );
 
+            CREATE TABLE IF NOT EXISTS lab_tests (
+                run_uid TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                scene_json TEXT NOT NULL,
+                message TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+
             CREATE TABLE IF NOT EXISTS account_checks (
                 run_uid TEXT NOT NULL,
                 account_id TEXT NOT NULL,
@@ -295,6 +304,9 @@ def init_db() -> None:
         if "reply_text" not in columns:
             c.execute("ALTER TABLE case_messages ADD COLUMN reply_text TEXT NOT NULL DEFAULT ''")
             c.execute("ALTER TABLE case_messages ADD COLUMN intent TEXT NOT NULL DEFAULT ''")
+
+        if "understood_json" not in columns:
+            c.execute("ALTER TABLE case_messages ADD COLUMN understood_json TEXT NOT NULL DEFAULT '{}'")
 
         for username, password, role, bank in (
             (ADMIN_USERNAME, ADMIN_PASSWORD, "ADMIN", None),

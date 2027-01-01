@@ -6,8 +6,9 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from .config import BASE_DIR, CITY_KEY
 from .db import init_db
-from . import llm
+from . import lab, llm
 from .engine import accept_event, catch_up_active_runs, spawn
+from .lab_routes import router as lab_router
 from .logging_utils import logger
 from .portal_routes import router as portal_router
 
@@ -15,6 +16,7 @@ from .portal_routes import router as portal_router
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    lab.end_interrupted()
     logger.info("Golden Hour backend started. Running startup catch-up...")
     spawn(catch_up_active_runs())
     yield
@@ -23,6 +25,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Golden Hour Multi-Bank Fraud AI", lifespan=lifespan)
 
 app.include_router(portal_router)
+app.include_router(lab_router)
 
 
 @app.get("/health")

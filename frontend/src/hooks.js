@@ -6,12 +6,13 @@ export const useSession = () => useContext(Session);
 
 const REFRESH_MS = 4000;
 
-/** Loads a path now and every few seconds. Keeps the last good data on the screen when a refresh fails. */
-export function useLive(path) {
+/** Loads a path now and every few seconds; `every` 0 loads it once, and no path loads nothing. Keeps the last good data on the screen when a refresh fails. */
+export function useLive(path, every = REFRESH_MS) {
   const { token, onDenied } = useSession();
   const [state, setState] = useState({ path, data: null, error: '' });
 
   const load = useCallback(async () => {
+    if (!path) return;
     try {
       const data = await call(path, { token });
       setState({ path, data, error: '' });
@@ -23,9 +24,10 @@ export function useLive(path) {
 
   useEffect(() => {
     load();
-    const timer = setInterval(() => document.hidden || load(), REFRESH_MS);
+    if (!every) return undefined;
+    const timer = setInterval(() => document.hidden || load(), every);
     return () => clearInterval(timer);
-  }, [load]);
+  }, [load, every]);
 
   const current = state.path === path ? state : { data: null, error: '' };
   return { ...current, reload: load };

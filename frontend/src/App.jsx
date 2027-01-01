@@ -5,12 +5,14 @@ import CasesPage from './CasesPage';
 import DocumentsPage from './DocumentsPage';
 import FreezesPage from './FreezesPage';
 import { linkTo, Session, useRoute } from './hooks';
+import LabPage from './LabPage';
 import Login from './Login';
 import NoticesPage from './NoticesPage';
 
 const STORED = 'golden-hour-session';
 const PAGES = {
   overview: ['Overview', AdminPage],
+  test: ['Test the AI', LabPage],
   cases: ['Cases', CasesPage],
   freezes: ['Freezes', FreezesPage],
   answers: ['Questions', AnswersPage],
@@ -49,7 +51,7 @@ export default function App() {
   const allowed = Object.keys(PAGES).filter((key) => admin || key !== 'overview');
   const current = allowed.includes(page) ? page : allowed[0];
   const Page = PAGES[current][1];
-  const pageProps = { cases: { runUid: params[0], caseId: params[1] }, documents: { docId: params[0] } }[current] || {};
+  const pageProps = { cases: { runUid: params[0], caseId: params[1] }, documents: { docId: params[0] }, test: { testId: params[0] } }[current] || {};
 
   return (
     <Session.Provider value={session}>

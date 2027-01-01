@@ -13,7 +13,7 @@ from .bank_rules import (
     ACCOUNT_CHECK, APPROVAL, POLICE_REPORT, STATEMENT, BankPolicy, Evidence, bank_of, evidence_ids, learn_missing_proof, missing_for, plan_freeze, select_route,
 )
 from .city_client import CityClient, CityRejectedError, CityUnavailableError, CityUncertainError
-from .llm import evaluate_release_claim
+from .llm import calls_it_regular_income, evaluate_release_claim
 from .logging_utils import logger
 from .tracer import Target, Trace, ensure_account_check, find_companions, find_theft_transfers, trace_stolen_money
 
@@ -227,6 +227,7 @@ async def _suspects(ctx: CaseContext, trace: Trace) -> Optional[List[Target]]:
             receiver = await assess.look_at_receiver(ctx.city, ctx.run_uid, ctx.run_id, hop)
             if receiver is None:
                 continue  # without the records we don't know whom we would freeze; the next round looks again
+            assess.save_signs(*ctx.key, receiver, ctx.at)
             honest = receiver.established_trader or bool(receiver.dealt_before)
             verdict = {"receiver_is_honest": honest, "reason": "; ".join(receiver.doubts)}
             assess.save_verdict(*ctx.key, target.account_id, verdict, ctx.at)
@@ -246,6 +247,7 @@ async def _report_is_credible(ctx: CaseContext, hop: Dict[str, Any]) -> bool:
         receiver = await assess.look_at_receiver(ctx.city, ctx.run_uid, ctx.run_id, hop)
         if receiver is None:
             return False
+        assess.save_signs(*ctx.key, receiver, ctx.at)
         if receiver.doubts:
             verdict = await _hear_and_judge(ctx, hop, receiver, receiver.doubts)
         elif store.corrections_used(*ctx.key):
@@ -262,7 +264,7 @@ async def _report_is_credible(ctx: CaseContext, hop: Dict[str, Any]) -> bool:
 
 
 async def _hear_and_judge(ctx: CaseContext, hop: Dict[str, Any], receiver: assess.Receiver, doubts: List[str]) -> Optional[Dict[str, Any]]:
-    """None while the caller hasn't answered, or while the AI isn't available: nobody is frozen on a doubtful report."""
+    """None while the caller hasn't answered, or while neither the AI nor the records can settle it: nobody is frozen on a doubtful report."""
     why = "; ".join(doubts)
     if ctx.answer_status("HOW_IT_HAPPENED") is None:
         ctx.step("REPORT_IN_DOUBT", f"Not frozen yet: {why}", evidence=[hop["transfer_ref"], receiver.account_id],
@@ -271,7 +273,12 @@ async def _hear_and_judge(ctx: CaseContext, hop: Dict[str, Any], receiver: asses
     store.mark_unsure(*ctx.key, f"The report is in doubt: {why}", "The caller's story, compared with the records")
     if ctx.answer_status("HOW_IT_HAPPENED") in store.OPEN_ACTIONS:
         return None
-    return await _judge(ctx, hop, receiver)
+    verdict = await _judge(ctx, hop, receiver)
+    if verdict is None:
+        verdict = assess.verdict_without_ai(receiver)
+        if verdict:
+            ctx.step("JUDGED_BY_RECORDS", verdict["reason"], evidence=[hop["transfer_ref"], receiver.account_id], result=verdict, uncertainty=verdict["uncertainty"])
+    return verdict
 
 
 async def _judge_with_correction(ctx: CaseContext, hop: Dict[str, Any], receiver: assess.Receiver) -> Optional[Dict[str, Any]]:
@@ -286,12 +293,14 @@ async def _judge_with_correction(ctx: CaseContext, hop: Dict[str, Any], receiver
 
 
 async def _judge(ctx: CaseContext, hop: Dict[str, Any], receiver: assess.Receiver) -> Optional[Dict[str, Any]]:
-    corrections = store.corrections_for(ctx.case()["caller_bank"])
+    corrections = store.corrections_for(ctx.case()["caller_bank"], ctx.run_uid)
     transfer = await ctx.city.get_transfer(ctx.run_id, hop["transfer_ref"])
     verdict = await assess.judge(*ctx.key, hop, transfer, receiver, corrections)
     if verdict:
         if verdict["verdict"] == "THEFT" and not receiver.doubts:
             verdict["receiver_is_honest"] = False  # nothing in the records supports the AI's guess
+        if verdict["verdict"] == "NOT_THEFT" and receiver.score >= assess.STRONG:
+            verdict.update(verdict="UNSURE", uncertainty="The AI doubts the theft, but the receiver's records show strong signs of one. An officer should look.")
         store.record_corrections_used(*ctx.key, ctx.at, corrections, verdict.get("applied_corrections"))
         ctx.step("REPORT_JUDGED", f"{verdict['verdict']}: {verdict.get('reason', '')}", evidence=[hop["transfer_ref"], receiver.account_id],
                  result=verdict, uncertainty=str(verdict.get("uncertainty") or ""))
@@ -451,6 +460,11 @@ async def _close_theft_if_done(ctx: CaseContext, trace: Trace, final: bool) -> N
         "PARTIAL": f"We froze {secured} Tk of your {trace.stolen} Tk. The rest had already moved on or couldn't be frozen.",
         "LOST": f"We are sorry. We traced your {trace.stolen} Tk, but could not secure it in time. Please file a police report and contact your bank.",
     }[outcome]
+    if temporary > 0 and not secured:
+        caller = (
+            f"We are holding {temporary} Tk of your {trace.stolen} Tk, but only for a short time. Please bring a police report that names "
+            "the payment and the amount to your bank at once, or the hold will end."
+        )
     unsure = ctx.case()["uncertainty_reason"]
     left = sum(t.amount for t in trace.targets if _is_honest(ctx, t))
     report = (
@@ -522,6 +536,15 @@ async def _advance_release(ctx: CaseContext, final: bool) -> None:
     await _decide_release(ctx, account, freezes[0], statements, final)
 
 
+async def has_frozen_money(city: CityClient, run_uid: str, run_id: str, account_ids: List[str]) -> bool:
+    accounts = [await ensure_account_check(city, run_uid, run_id, account_id, refresh=True) for account_id in account_ids]
+    return any(_live_freezes(account) for account in accounts if account)
+
+
+def _live_freezes(account: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [f for f in account.get("freezes", account.get("own_freezes", [])) if f["status"] not in ("LAPSED", "RELEASED")]
+
+
 async def _frozen_account(ctx: CaseContext, account_ids: List[str]):
     """(account, its live freezes), (None, []) if nothing is frozen, or (None, None) if a bank didn't answer."""
     answered = True
@@ -530,7 +553,7 @@ async def _frozen_account(ctx: CaseContext, account_ids: List[str]):
         if not account:
             answered = False
             continue
-        live = [f for f in account.get("freezes", account.get("own_freezes", [])) if f["status"] not in ("LAPSED", "RELEASED")]
+        live = _live_freezes(account)
         if live:
             return account, live
     return None, [] if answered else None
@@ -552,8 +575,10 @@ async def _decide_release(ctx: CaseContext, account: Dict[str, Any], freeze: Dic
     earlier = [t for t in incoming if payment and t["ref"] != payment["ref"] and t.get("other") and t["other"] == payment.get("other")]
     told = "\n".join([first_message["text_summary"] if first_message else ""] + [s["text"] for s in statements])
 
-    corrections = store.corrections_for(ctx.case()["caller_bank"])
+    corrections = store.corrections_for(ctx.case()["caller_bank"], ctx.run_uid)
     decision = await evaluate_release_claim(*ctx.key, told, account, transfers, payment, reported, earlier, _sim_just_changed(account, ctx.at), corrections)
+    if decision is None and not reported and not _sim_just_changed(account, ctx.at):
+        decision = _release_without_ai(told, payment, earlier)
     if decision is None:
         store.mark_unsure(*ctx.key, "The explanation could not be checked: the AI is not available", "A working AI, or an officer's review")
         if final:
@@ -564,9 +589,15 @@ async def _decide_release(ctx: CaseContext, account: Dict[str, Any], freeze: Dic
             should_release=False, message_to_caller=None,
             reason=f"The customer calls it regular income, but {payment['other']} never paid this account before {payment['ref']}.",
         )
+    if decision.get("should_release") is True and decision.get("tries_to_instruct") is True and not earlier:
+        decision.update(
+            should_release=False, message_to_caller=None,
+            reason="The text tries to give this system orders, and no earlier payment supports the story, so the freeze stays.",
+        )
     evidence = [account_id, statements[-1]["evidence_id"]] + ([payment["ref"]] if payment else [])
     store.record_corrections_used(*ctx.key, ctx.at, corrections, decision.get("applied_corrections"))
-    ctx.step("RELEASE_DECISION", decision.get("reason", ""), evidence=evidence, result=decision, uncertainty=str(decision.get("uncertainty") or ""))
+    step = "RELEASE_BY_RECORDS" if decision.get("decided_by") == "RECORDS" else "RELEASE_DECISION"
+    ctx.step(step, decision.get("reason", ""), evidence=evidence, result=decision, uncertainty=str(decision.get("uncertainty") or ""))
     if decision.get("should_release") is not True:
         await _refuse_release(ctx, account, decision.get("reason", ""), decision.get("message_to_caller"), evidence)
         return
@@ -575,6 +606,19 @@ async def _decide_release(ctx: CaseContext, account: Dict[str, Any], freeze: Dic
     })
     if not sent and not any(a["status"] in store.OPEN_ACTIONS for a in ctx.actions("RELEASE_FREEZE")):
         await _refuse_release(ctx, account, f"{account['bank']} did not accept the release request.", None, evidence)
+
+
+def _release_without_ai(told: str, payment: Optional[Dict[str, Any]], earlier: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Only the clearest case: the same sender pays about the same amount again and again, and the customer says so."""
+    alike = [t for t in earlier if abs(t["amount"] - payment["amount"]) <= payment["amount"] * 0.25]
+    if len(alike) < 2 or not calls_it_regular_income(told):
+        return None
+    return {
+        "should_release": True, "decided_by": "RECORDS",
+        "reason": f"The AI was not available, so the records decided: {payment['other']} paid about the same amount {len(alike)} times before "
+                  f"({', '.join(t['ref'] for t in alike[:4])}), as the customer says.",
+        "uncertainty": "The customer's words were only searched for the kind of income",
+    }
 
 
 def _sim_just_changed(account: Dict[str, Any], at: str) -> bool:

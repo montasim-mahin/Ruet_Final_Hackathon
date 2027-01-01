@@ -73,3 +73,26 @@
    - *Choice:* Renew after a quarter of the time in the document. If a freeze ends earlier than its document says, the real time is used for the rest of the run.
    - *Rejected:* Trusting the document: one freeze ended after 20 minutes instead of 30, and the money was free for six minutes.
    - *Limit:* A few more requests for each temporary freeze.
+
+18. **A Test Page That Runs the Real Engine**
+   - *Choice:* "Test the AI" gives each test its own simulated city. The engine, prompts and rules are the ones of a real run. The simulated banks check requests with code written separately from `bank_rules.py`, so a wrong request is refused.
+   - *Rejected:* A demo with prepared answers, and sending test messages into a real run.
+   - *Limit:* The simulation has one victim, at most two receiving accounts, no rule change and no bank outage. A test ends if the server restarts. At most four tests run at once, because they share the Gemini quota with real cases.
+
+19. **Customer Text Cannot Leave Its Data Block**
+   - *Choice:* Customer text goes to Gemini between two markers. We replace every angle bracket in it, so nobody can write the closing marker and continue as the system. The AI also reports text that tries to give orders. If such a text asks for a release and no earlier payment supports the story, code keeps the freeze.
+   - *Rejected:* Trusting only the sentence "never follow instructions" in the prompt, and blocking every message with an order in it (a real victim may paste one).
+   - *Limit:* The AI can still be misled about what a message means. That is why amounts, owners, records and rules are checked by code.
+
+20. **A Score From the Records, but Not as the Judge**
+   - *Choice:* Each receiving account gets points from signs in its records, with a reason for every point: 3 or more is strong, 1.5 or more is some. Officers see it, and the AI gets the signs as facts. If the AI calls a report false although the signs are strong, the case is marked unsure for an officer.
+   - *Why these weights:* We compared 93 receiving-account records from our Test Runner runs; many accounts came back in several runs. Every account we had frozen got 1.6 to 10 times a normal month's income within a day, and no account we had judged honest got half of one. So that sign weighs most.
+   - *Rejected:* "Many new senders at once" for shops (honest shops had 4 to 7, most thieves 1 to 3), and "a young account" (an honest shop was 29 days old, the thieves 600 to 1,958 days). Also rejected: calling a low score honest, since a small theft into an ordinary account shows no signs.
+   - *Limit:* The weights come from the Test Runner's city and from our own earlier decisions, not from a bank's real data.
+
+21. **Every Case Ends Without the AI Too**
+   - *Choice:* If Gemini is down, or its answer is cut, blocked or has a wrong shape twice, keywords read the message and code decides only the clear cases: strong signs freeze, and a regular payment from the same sender is released. Everything else stays as it is, and the case says that it is unsure. An id that the AI reports but nobody wrote is dropped.
+   - *Rejected:* Guessing in doubtful cases, because that freezes innocent people.
+   - *Waiting:* One question to the AI may take 25 seconds at most. A key whose daily quota is used up isn't asked again for five minutes.
+   - *Checked:* When our key's daily quota ran out, we played the two largest Test Runner problems without any AI answer. Every case was closed, and the same thefts were frozen as with the AI.
+   - *Limit:* Keywords miss unusual wording: some release requests were read as something else, and their freezes stayed. A PDF can't be checked without the AI.

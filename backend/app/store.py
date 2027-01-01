@@ -11,6 +11,18 @@ LIVE_FREEZES = ("ACTIVE", "UNDER_REVIEW")
 OPEN_ACTIONS = ("INTENT", "PENDING", "UNKNOWN", "UNAVAILABLE")
 
 
+TEST_RUN = "test::"  # how the run_uid of a test in the portal starts
+
+
+def is_test(run_uid: str) -> bool:
+    return run_uid.startswith(TEST_RUN)
+
+
+def may_see_test(user: Dict[str, Any], run_uid: str) -> bool:
+    test = one("SELECT username FROM lab_tests WHERE run_uid = ?", run_uid)
+    return bool(test) and (user["role"] == "ADMIN" or test["username"] == user["username"])
+
+
 def rows(sql: str, *params) -> List[Dict[str, Any]]:
     with tx() as c:
         return [dict(r) for r in c.execute(sql, params).fetchall()]
@@ -101,17 +113,20 @@ def account_was_checked(run_uid: str, account_id: str) -> bool:
 
 # --- officer corrections --------------------------------------------------------------------------------------------
 
-def corrections_for(bank: str) -> List[Dict[str, Any]]:
-    """The newest corrections by this bank's officers or the admin, with the case that each one was about."""
+def corrections_for(bank: str, run_uid: str) -> List[Dict[str, Any]]:
+    """
+    The newest corrections by this bank's officers or the admin, with the case that each one was about.
+    What someone wrote about a test never guides a real case.
+    """
     return rows(
         """
         SELECT o.id, o.wrong_decision, o.correction_note, o.case_id, r.run_id, c.case_type, c.outcome, c.report_to_bank
         FROM officer_corrections o
         LEFT JOIN cases c ON c.run_uid = o.run_uid AND c.case_id = o.case_id
         LEFT JOIN runs r ON r.run_uid = o.run_uid
-        WHERE o.bank IN (?, 'ADMIN') ORDER BY o.id DESC LIMIT 8
+        WHERE o.bank IN (?, 'ADMIN') AND (? OR NOT is_test(o.run_uid)) ORDER BY o.id DESC LIMIT 8
         """,
-        bank,
+        bank, is_test(run_uid),
     )
 
 

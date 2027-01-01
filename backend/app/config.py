@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -15,6 +16,9 @@ def _required(name: str) -> str:
 
 
 CITY_URL: str = os.getenv("CITY_URL", "http://localhost:12027").rstrip("/")
+# In a container, "localhost" is the container itself. docker-compose.yml names the address of the computer around it
+if os.getenv("LOCALHOST_IS"):
+    CITY_URL = re.sub(r"//(localhost|127\.0\.0\.1)(?=[:/]|$)", f"//{os.environ['LOCALHOST_IS']}", CITY_URL)
 CITY_KEY: str = _required("CITY_KEY")
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
 GEMINI_API_KEYS: list[str] = [

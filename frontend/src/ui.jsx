@@ -2,6 +2,8 @@ import React from 'react';
 
 export const Tag = ({ tone = 'plain', children }) => <span className={`tag ${tone}`}>{children}</span>;
 
+export const Actor = ({ who }) => <span className={`actor ${who.toLowerCase()}`}>{who}</span>;
+
 export const Notice = ({ error }) => (error ? <p className="alert" role="alert">{error}</p> : null);
 
 export function Loading({ data, error, empty, children }) {

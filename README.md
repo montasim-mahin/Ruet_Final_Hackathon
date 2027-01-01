@@ -66,6 +66,8 @@ More decisions, with what we rejected and their limits: [docs/DECISIONS.md](docs
 | Several people report one theft | Link them to one case |
 | The backend restarts mid-run | Resume from the database and catch up on missed events |
 | A bank changes a rule mid-run | Use the new document for that run and reconfirm freezes if needed |
+| Gemini is down, or gives a cut, blocked or malformed answer | Read messages by keywords, and decide only what the bank records show clearly |
+| Someone guesses passwords | After five wrong ones, close that login for ten minutes |
 | An innocent person is frozen | Verify the owner, review the evidence, release |
 
 ## Front end
@@ -79,6 +81,12 @@ More decisions, with what we rejected and their limits: [docs/DECISIONS.md](docs
 
 Each bank sees only what concerns it, and the server enforces this. For example, the bank receiving stolen money sees the incoming transfer and the freeze, but not the victim's phone number or other transactions.
 
+### Test the AI with your own message
+
+Every signed-in user has a **Test the AI** page. Write as a customer in Bangla, Banglish or English, attach a PDF, choose what the bank's records say, and answer the AI's questions. The page marks the words that the AI decided by, and shows five steps with who did each: the AI, our code, a bank or the customer. Every real case shows the same five steps.
+
+The message goes through the same engine, prompts and bank rules as a real one. Only the city behind it is simulated (`lab.py`), and its banks refuse a freeze without the right document or proof. Tests never appear among the real cases, and a correction written about a test never guides a real case.
+
 ## Build checklist
 
 - [x] Event API: answers `200` at once, removes duplicates, works in the background
@@ -90,6 +98,7 @@ Each bank sees only what concerns it, and the server enforces this. For example,
 - [x] Case records with steps, reasons, doubts and LLM cost
 - [x] Admin panel
 - [x] Bank portal with server-side access control
+- [x] "Test the AI": write any message in the portal and follow each step
 - [ ] Live deployment
 
 Optional tasks: all four are built. Linked cases have not come up in a Test Runner problem yet.
@@ -130,19 +139,24 @@ python3.12 -m venv .venv && ./.venv/bin/pip install -r requirements.txt
 
 ## Deployment
 
-One container serves the event API (`/events`) and the website (`/`). Keep `/data` on a disk that survives a restart, and run exactly one instance.
-```bash
-docker build -t golden-hour .
-docker run -d --name golden-hour --restart unless-stopped -p 80:9000 --env-file .env -v golden-hour-data:/data golden-hour
-```
-
-### Stop and restart
+One container serves the event API (`/events`) and the website (`/`). With a filled-in `.env`:
 
 ```bash
-docker stop golden-hour
-docker start golden-hour   # finishes saved events, then takes the missed ones from the city's inbox
+docker compose up -d --build   # start, on port 9000
+docker compose stop            # stop
+docker compose start           # finishes saved events, then takes the missed ones from the city's inbox
 ```
-Without Docker: stop it with Ctrl-C, and start it with the last command of "Run the project".
+
+Switching to the Evaluator, updates, backups and what to do when something fails: [docs/RUNBOOK.md](docs/RUNBOOK.md).
+
+## Automatic tests
+
+They need no key and cost nothing. Whole cases run through the real engine, with scripted AI answers and with the AI off.
+
+```bash
+./.venv/bin/pip install -r requirements-dev.txt && ./.venv/bin/python -m pytest
+(cd frontend && npm ci && npm test)
+```
 
 ## Optional tasks, and how to check each
 
@@ -155,7 +169,7 @@ Without Docker: stop it with Ctrl-C, and start it with the last command of "Run 
 
 - `backend/app/` — FastAPI backend:
   - `engine.py` events, run separation, restart recovery · `case_flow.py` one case from report to close · `tracer.py` stolen-money ledger · `assess.py` is the receiver honest
-  - `bank_rules.py` bank rules as data · `actions.py` outbox and retries · `city_client.py` rate-limited API client · `llm.py` Gemini · `portal_routes.py` RBAC portal
+  - `bank_rules.py` bank rules as data · `actions.py` outbox and retries · `city_client.py` rate-limited API client · `llm.py` Gemini · `portal_routes.py` RBAC portal · `lab.py`, `lab_routes.py` the simulated city behind "Test the AI"
 - `frontend/` — React + Vite: the admin panel and the bank portal, one file for each page.
 - `docs/DECISIONS.md` — Key engineering decisions, rejected alternatives, and limits.
 - `docs/ARCHITECTURE.md` — Mermaid system, sequence, and fault-tolerance diagrams.

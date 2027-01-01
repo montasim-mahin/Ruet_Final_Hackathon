@@ -16,6 +16,7 @@ flowchart LR
     Actions & Tracer & Assess --> Client["city_client.py<br/>8 requests a second, writes first"]
     Client --> City
     DB --> Portal["portal_routes.py<br/>who may see what"] --> Web["React<br/>admin panel, bank portal"]
+    Web -->|"Test the AI"| Lab["lab.py<br/>simulated city and banks"] <--> Engine
 ```
 
 Gemini reads and weighs. Only code decides amounts, rules and requests.

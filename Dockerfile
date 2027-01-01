@@ -1,18 +1,27 @@
-FROM node:22-slim AS portal
-WORKDIR /portal
-COPY frontend/package.json frontend/package-lock.json ./
-RUN npm ci
+# Stage 1: Build React Frontend
+FROM node:20-alpine AS frontend-build
+WORKDIR /app/frontend
+COPY frontend/package*.json ./
+RUN npm install --silent
 COPY frontend/ ./
 RUN npm run build
 
+# Stage 2: Python Backend + Built Frontend
 FROM python:3.12-slim
 WORKDIR /app
-ENV PYTHONUNBUFFERED=1 DB_PATH=/data/golden_hour.db LOG_PATH=/data/backend.log PORT=9000
+
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY backend/ backend/
-COPY --from=portal /portal/dist frontend/dist
-VOLUME /data
+
+COPY backend/ ./backend/
+COPY docs/ ./docs/
+COPY README.md ./
+COPY --from=frontend-build /app/frontend/dist ./frontend/dist
+
+RUN mkdir -p /app/data
+
+ENV HOST=0.0.0.0
+ENV PORT=9000
 EXPOSE 9000
-# One process: the event engine keeps its locks and its request limit in memory
-CMD ["sh", "-c", "exec uvicorn backend.app.main:app --host 0.0.0.0 --port ${PORT}"]
+
+CMD ["sh", "-c", "uvicorn backend.app.main:app --host 0.0.0.0 --port ${PORT:-9000} --workers 1"]

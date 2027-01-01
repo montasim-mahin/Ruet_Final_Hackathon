@@ -1,14 +1,15 @@
 import json
 from typing import Any, Dict, List
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from . import store
+from . import assess, store
 from .auth import create_token, get_current_user, require_admin
 from .city_client import CityRejectedError, CityUnavailableError, CityUncertainError
 from .db import tx
 from .engine import city_client
+from .login_guard import LoginGuard
 from .passwords import hash_password, password_matches
 
 router = APIRouter(prefix="/api", tags=["portal"])
@@ -35,12 +36,21 @@ class CorrectionReq(BaseModel):
     correction_note: str = Field(min_length=1, max_length=1000)
 
 
+_guard = LoginGuard()
+
+
 @router.post("/auth/login")
-def login(req: LoginReq):
+def login(req: LoginReq, request: Request):
+    who = (req.username.lower(), request.client.host if request.client else "")
+    wait = _guard.seconds_to_wait(who)
+    if wait:
+        raise HTTPException(status_code=429, detail=f"Too many wrong passwords. Try again in {-(-wait // 60)} minutes.", headers={"Retry-After": str(wait)})
     with tx() as c:
         user = c.execute("SELECT * FROM portal_users WHERE username = ?", (req.username,)).fetchone()
     if not user or not password_matches(req.password, user["password_hash"]):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
+        _guard.failed(who)
+        raise HTTPException(status_code=401, detail="Wrong username or password")
+    _guard.succeeded(who)
     if user["status"] != "APPROVED":
         raise HTTPException(status_code=403, detail=f"Account is {user['status']}. Wait for admin approval.")
     tok = create_token({"username": user["username"], "role": user["role"], "bank": user["bank"]})
@@ -74,12 +84,13 @@ def admin_overview(user: Dict[str, Any] = Depends(require_admin)):
                 (SELECT COUNT(*) FROM cases c WHERE c.run_uid = r.run_uid) AS cases,
                 (SELECT COUNT(*) FROM cases c WHERE c.run_uid = r.run_uid AND c.status = 'OPEN') AS open_cases,
                 (SELECT COALESCE(SUM(u.cost_usd), 0) FROM llm_usage u WHERE u.run_uid = r.run_uid) AS cost_usd
-            FROM runs r ORDER BY r.rowid DESC LIMIT 12
+            FROM runs r WHERE NOT is_test(r.run_uid) ORDER BY r.rowid DESC LIMIT 12
             """),
         "activity": store.rows(
             """
             SELECT s.id, s.run_uid, r.run_id, s.case_id, s.at, s.step_type, s.summary, c.caller_bank FROM case_steps s
-            JOIN runs r USING (run_uid) LEFT JOIN cases c ON c.run_uid = s.run_uid AND c.case_id = s.case_id ORDER BY s.id DESC LIMIT 25
+            JOIN runs r USING (run_uid) LEFT JOIN cases c ON c.run_uid = s.run_uid AND c.case_id = s.case_id
+            WHERE NOT is_test(s.run_uid) ORDER BY s.id DESC LIMIT 25
             """),
         "failures": [*_failed_actions(), *_failed_events()],
         "total_llm_cost_usd": cost["usd"],
@@ -93,7 +104,7 @@ def _failed_actions() -> List[Dict[str, Any]]:
         """
         SELECT a.run_uid, r.run_id, a.case_id, a.action_type AS what, a.account_id, a.amount, a.status, a.result_json, a.updated_at AS at
         FROM actions a JOIN runs r USING (run_uid)
-        WHERE a.status IN ('FAILED', 'REJECTED', 'REFUSED', 'UNKNOWN', 'UNAVAILABLE') ORDER BY a.updated_at DESC LIMIT 30
+        WHERE NOT is_test(a.run_uid) AND a.status IN ('FAILED', 'REJECTED', 'REFUSED', 'UNKNOWN', 'UNAVAILABLE') ORDER BY a.updated_at DESC LIMIT 30
         """)
     for action in found:
         result = json.loads(action.pop("result_json") or "{}")
@@ -106,7 +117,7 @@ def _failed_events() -> List[Dict[str, Any]]:
         """
         SELECT e.run_uid, r.run_id, NULL AS case_id, e.kind AS what, NULL AS account_id, 0 AS amount, 'FAILED' AS status,
             'Event ' || e.n || ' could not be processed' AS reason, e.created_at AS at
-        FROM events e JOIN runs r USING (run_uid) WHERE e.processed = 2 ORDER BY e.id DESC LIMIT 10
+        FROM events e JOIN runs r USING (run_uid) WHERE e.processed = 2 AND NOT is_test(e.run_uid) ORDER BY e.id DESC LIMIT 10
         """)
 
 
@@ -135,7 +146,9 @@ _CALLER_FIELDS = ("caller_customer_id", "message_to_caller")
 
 
 def _view_of(user: Dict[str, Any], case: Dict[str, Any]) -> str:
-    """FULL, PARTNER, or "" when the case doesn't concern this user's bank."""
+    """FULL, PARTNER, or "" when the case doesn't concern this user's bank. A test belongs to whoever started it."""
+    if store.is_test(case["run_uid"]):
+        return "FULL" if store.may_see_test(user, case["run_uid"]) else ""
     if user["role"] == "ADMIN" or user["bank"] == case["caller_bank"]:
         return "FULL"
     return "PARTNER" if user["bank"] in json.loads(case["involved_banks_json"] or "[]") else ""
@@ -164,14 +177,20 @@ def _case_for(user: Dict[str, Any], run_uid: str, case_id: str) -> Dict[str, Any
 
 @router.get("/portal/cases")
 def list_cases(user: Dict[str, Any] = Depends(get_current_user)):
-    found = store.rows("SELECT c.*, r.run_id, r.status AS run_status FROM cases c JOIN runs r USING (run_uid) ORDER BY r.rowid DESC, c.rowid DESC LIMIT 400")
+    found = store.rows("SELECT c.*, r.run_id, r.status AS run_status FROM cases c JOIN runs r USING (run_uid) WHERE NOT is_test(run_uid) ORDER BY r.rowid DESC, c.rowid DESC LIMIT 400")
     return {"cases": [_shown(c, view) for c in found if (view := _view_of(user, c))]}
 
 
 @router.get("/portal/cases/{run_uid:path}/{case_id}")
 def get_case_detail(run_uid: str, case_id: str, user: Dict[str, Any] = Depends(get_current_user)):
-    case = _case_for(user, run_uid, case_id)
-    full = case["view"] == "FULL"
+    return case_record(_case_for(user, run_uid, case_id), user)
+
+
+def case_record(case: Dict[str, Any], user: Dict[str, Any]) -> Dict[str, Any]:
+    """Everything the case page shows, cut down to what this user may see."""
+    if "view" not in case:
+        case = _shown(case, _view_of(user, case))
+    run_uid, case_id, full = case["run_uid"], case["case_id"], case["view"] == "FULL"
     steps = store.rows("SELECT * FROM case_steps WHERE run_uid = ? AND case_id = ? ORDER BY id", run_uid, case_id)
     for step in steps:
         step["evidence"] = json.loads(step.pop("evidence_json") or "[]")
@@ -181,12 +200,14 @@ def get_case_detail(run_uid: str, case_id: str, user: Dict[str, Any] = Depends(g
     return {
         "case": case,
         "messages": store.rows(
-            "SELECT message_id, bank, text_summary, at FROM case_messages WHERE run_uid = ? AND case_id = ? ORDER BY at", run_uid, case_id) if full else [],
+            "SELECT message_id, bank, text_summary, understood_json, at FROM case_messages WHERE run_uid = ? AND case_id = ? ORDER BY at", run_uid, case_id) if full else [],
+        "ai_calls": store.one("SELECT COUNT(*) AS n FROM llm_usage WHERE run_uid = ? AND case_id = ?", run_uid, case_id)["n"],
         "steps": steps,
         "freezes": store.freezes_of(run_uid, case_id),
         "ledger": store.rows("SELECT * FROM stolen_ledger WHERE run_uid = ? AND case_id = ? ORDER BY hop, id", run_uid, case_id),
         "honest_accounts": [e["evidence_id"].removeprefix("VERDICT-") for e in store.evidence_of(run_uid, case_id, "VERDICT")
                             if json.loads(e["text"]).get("receiver_is_honest")],
+        "signs": assess.signs_of(run_uid, case_id),
         "linked_cases": _linked_cases(run_uid, case_id, user),
         "corrections": [c for c in store.rows("SELECT * FROM officer_corrections WHERE run_uid = ? AND case_id = ? ORDER BY id", run_uid, case_id)
                         if user["role"] == "ADMIN" or c["bank"] in (user["bank"], "ADMIN")],
@@ -197,7 +218,7 @@ def _linked_cases(run_uid: str, case_id: str, user: Dict[str, Any]) -> List[Dict
     """Other victims whose money reached the same account, unless we judged that account honest."""
     found = store.rows(
         """
-        SELECT other.case_id, other.criminal_account_id, other.amount, c.caller_bank, c.involved_banks_json, c.outcome, c.status
+        SELECT other.run_uid, other.case_id, other.criminal_account_id, other.amount, c.caller_bank, c.involved_banks_json, c.outcome, c.status
         FROM linked_cases mine
         JOIN linked_cases other ON other.run_uid = mine.run_uid AND other.criminal_account_id = mine.criminal_account_id AND other.case_id != mine.case_id
         JOIN cases c ON c.run_uid = other.run_uid AND c.case_id = other.case_id
@@ -227,7 +248,7 @@ def add_correction(run_uid: str, case_id: str, req: CorrectionReq, user: Dict[st
 @router.get("/portal/freezes")
 def list_freezes(user: Dict[str, Any] = Depends(get_current_user)):
     """A bank sees the freezes on its own accounts."""
-    found = store.rows("SELECT f.*, r.run_id FROM freezes f JOIN runs r USING (run_uid) ORDER BY r.rowid DESC, f.created_at DESC LIMIT 400")
+    found = store.rows("SELECT f.*, r.run_id FROM freezes f JOIN runs r USING (run_uid) WHERE NOT is_test(run_uid) ORDER BY r.rowid DESC, f.created_at DESC LIMIT 400")
     return {"freezes": [f for f in found if user["role"] == "ADMIN" or f["bank"] == user["bank"]]}
 
 
@@ -237,7 +258,7 @@ def list_answers(user: Dict[str, Any] = Depends(get_current_user)):
     found = store.rows(
         """
         SELECT m.message_id, r.run_id, m.bank, m.intent, m.text_summary, m.reply_text, m.at FROM case_messages m JOIN runs r USING (run_uid)
-        WHERE m.case_id IS NULL AND m.reply_text != '' ORDER BY r.rowid DESC, m.at DESC LIMIT 200
+        WHERE m.case_id IS NULL AND m.reply_text != '' AND NOT is_test(run_uid) ORDER BY r.rowid DESC, m.at DESC LIMIT 200
         """)
     return {"answers": [m for m in found if user["role"] == "ADMIN" or m["bank"] == user["bank"]]}
 

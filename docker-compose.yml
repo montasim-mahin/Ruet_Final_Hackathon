@@ -1,0 +1,27 @@
+# docker compose up -d --build     starts the event API and the portal on port 9000. Needs a filled-in .env
+services:
+  golden-hour:
+    build: .
+    image: golden-hour
+    restart: unless-stopped
+    ports:
+      - "${HOST_PORT:-9000}:9000"
+    env_file: .env
+    environment:
+      PORT: "9000"
+      DB_PATH: /data/golden_hour.db
+      LOG_PATH: /data/backend.log
+      LOCALHOST_IS: host.docker.internal  # so that CITY_URL=http://localhost:12027 reaches a Test Runner on this computer
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - golden-hour-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:9000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  golden-hour-data:

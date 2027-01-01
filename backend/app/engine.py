@@ -14,7 +14,7 @@ from .bank_rules import apply_rule_change
 from .case_flow import CaseContext, advance_case, apply_result
 from .city_client import CityClient, CityRejectedError
 from .config import CITY_KEY, CITY_URL
-from .llm import analyze_pdf_attachment, answer_question, attribute_usage, classify_message, extract_freeze_rule, read_amount
+from .llm import analyze_pdf_attachment, answer_question, attribute_usage, classify_message, extract_freeze_rule, read_amount, read_by_keywords
 from .logging_utils import logger, scrub_pii
 
 CLOSE_BEFORE_END = timedelta(minutes=4)  # city time
@@ -29,6 +29,7 @@ _locks: Dict[Any, asyncio.Lock] = {}
 _tasks: set = set()
 _monitored: set = set()
 _city: Optional[CityClient] = None
+_test_cities: Dict[str, Any] = {}  # run_uid -> lab.LabCity
 
 
 def city_client() -> CityClient:
@@ -36,6 +37,19 @@ def city_client() -> CityClient:
     if _city is None:
         _city = CityClient(CITY_URL, CITY_KEY)
     return _city
+
+
+def city_for(run_uid: str) -> Any:
+    """The city a run belongs to: Byte City itself, or the simulated one of a test in the portal."""
+    return _test_cities.get(run_uid) or city_client()
+
+
+def use_test_city(run_uid: str, city: Any) -> None:
+    _test_cities[run_uid] = city
+
+
+def forget_test_city(run_uid: str) -> None:
+    _test_cities.pop(run_uid, None)
 
 
 def _lock(*key) -> asyncio.Lock:
@@ -62,13 +76,19 @@ def accept_event(ev: Dict[str, Any]) -> None:
     if ev["kind"] == "CONNECTION_CHECK":
         return
     run_uid = _resolve_run(ev)
+    if save_event(run_uid, ev):
+        spawn(process_event(run_uid, ev))
+
+
+def save_event(run_uid: str, ev: Dict[str, Any]) -> bool:
+    """False when we already have this event."""
     if store.one("SELECT 1 FROM events WHERE run_uid = ? AND n = ?", run_uid, ev["n"]):
-        return  # the same event again
+        return False
     store.run(
         "INSERT INTO events (run_uid, n, kind, at, payload_json, processed) VALUES (?, ?, ?, ?, ?, 0)",
         run_uid, ev["n"], ev["kind"], ev["at"], json.dumps(ev, ensure_ascii=False),
     )
-    spawn(process_event(run_uid, ev))
+    return True
 
 
 def _resolve_run(ev: Dict[str, Any]) -> str:
@@ -115,7 +135,7 @@ async def _on_bank_joined(run_uid: str, ev: Dict[str, Any]) -> None:
     bank = ev["bank"]
     store.run("INSERT OR REPLACE INTO bank_connections (run_uid, bank, name, token, connected) VALUES (?, ?, ?, ?, 0)",
               run_uid, bank, ev.get("name", bank), ev["token"])
-    await city_client().connect_bank(ev["run_id"], bank, ev["token"])
+    await city_for(run_uid).connect_bank(ev["run_id"], bank, ev["token"])
     store.run("UPDATE bank_connections SET connected = 1 WHERE run_uid = ? AND bank = ?", run_uid, bank)
     logger.info("Connected bank %s for run %s", bank, run_uid)
 
@@ -124,7 +144,7 @@ async def _on_run_started(run_uid: str, ev: Dict[str, Any]) -> None:
     store.run("UPDATE runs SET status = 'RUNNING', starts_at = ?, ends_at = ?, seconds_per_minute = ? WHERE run_uid = ? AND status != 'ENDED'",
               ev["starts_at"], ev["ends_at"], ev["seconds_per_minute"], run_uid)
     spawn(monitor_run(run_uid))
-    store.save_documents(run_uid, await city_client().get_run_documents(ev["run_id"]))
+    store.save_documents(run_uid, await city_for(run_uid).get_run_documents(ev["run_id"]))
 
 
 async def _on_run_ended(run_uid: str, ev: Dict[str, Any]) -> None:
@@ -139,21 +159,25 @@ async def _on_run_ended(run_uid: str, ev: Dict[str, Any]) -> None:
 async def _on_message(run_uid: str, ev: Dict[str, Any]) -> None:
     run_id, msg_id, bank = ev["run_id"], ev["id"], ev["bank"]
     own = ev["customer"].get("accounts", [])
-    corrections = store.corrections_for(bank)
-    parsed = await classify_message(run_uid, msg_id, bank, ev["text"], corrections, store.frozen_among(run_uid, own))
+    corrections = store.corrections_for(bank, run_uid)
+    frozen = store.frozen_among(run_uid, own)
+    parsed = await classify_message(run_uid, msg_id, bank, ev["text"], corrections, frozen)
+    if parsed.get("read_by") == "KEYWORDS" and not frozen and await case_flow.has_frozen_money(city_for(run_uid), run_uid, run_id, own):
+        parsed = read_by_keywords(ev["text"], has_frozen_money=True)  # a freeze that the bank made without us
     intent = parsed.get("intent") or "THEFT_REPORT"
     tx_ref = ev.get("transfer_ref") or parsed.get("transfer_ref")
     store.run(
         """
-        INSERT OR IGNORE INTO case_messages (run_uid, message_id, case_id, bank, customer_id, intent, text_summary, transfer_ref, attachments_json, at)
-        VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+        INSERT OR IGNORE INTO case_messages (run_uid, message_id, case_id, bank, customer_id, intent, text_summary, transfer_ref, attachments_json, at, understood_json)
+        VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         run_uid, msg_id, bank, ev["customer"]["id"], intent, scrub_pii(ev["text"]), tx_ref, json.dumps(ev.get("attachments", [])), ev["at"],
+        scrub_pii(json.dumps(parsed, ensure_ascii=False)),
     )
 
     if intent in ("GENERAL_QUESTION", "SPAM"):
         reply = await _reply_text(run_uid, ev, parsed, own)
-        await city_client().reply_message(run_id, msg_id, reply)
+        await city_for(run_uid).reply_message(run_id, msg_id, reply)
         store.run("UPDATE case_messages SET reply_text = ? WHERE run_uid = ? AND message_id = ?", scrub_pii(reply), run_uid, msg_id)
         return
 
@@ -164,7 +188,7 @@ async def _on_message(run_uid: str, ev: Dict[str, Any]) -> None:
 
     if intent == "QUARREL_NOT_THEFT":
         async with _lock("case", run_uid, case_id):
-            ctx = CaseContext(city_client(), run_uid, run_id, case_id, ev["at"])
+            ctx = CaseContext(city_for(run_uid), run_uid, run_id, case_id, ev["at"])
             await case_flow.close_case(
                 ctx, "REJECTED",
                 "This looks like a disagreement about goods or delivery, not a theft, so we can't freeze the seller's money. "
@@ -205,7 +229,7 @@ async def _case_for_message(run_uid: str, ev: Dict[str, Any], parsed: Dict[str, 
         case_id = _existing_theft_case(run_uid, tx_ref, victim) or _case_of_same_person(run_uid, ev["customer"], victim_name, claimed)
     if case_id:
         try:
-            await city_client().add_case_message(run_id, case_id, msg_id)
+            await city_for(run_uid).add_case_message(run_id, case_id, msg_id)
         except CityRejectedError as e:
             if e.code != "MESSAGE_IN_CASE":
                 case_id = None
@@ -214,7 +238,7 @@ async def _case_for_message(run_uid: str, ev: Dict[str, Any], parsed: Dict[str, 
         if store.get_case(run_uid, case_id)["victim_account_id"] is None and victim:  # a relative wrote first, now the owner did
             store.update_case(run_uid, case_id, victim_account_id=victim, victim_name=None)
     else:
-        case_id = await _open_case(run_id, msg_id)
+        case_id = await _open_case(run_uid, run_id, msg_id)
         store.run(
             """
             INSERT OR IGNORE INTO cases
@@ -268,13 +292,13 @@ def _same_name(a: Optional[str], b: Optional[str]) -> bool:
     return bool(a and b) and " ".join(a.lower().split()) == " ".join(b.lower().split())
 
 
-async def _open_case(run_id: str, msg_id: str) -> str:
+async def _open_case(run_uid: str, run_id: str, msg_id: str) -> str:
     try:
-        return (await city_client().open_case(run_id, [msg_id]))["case_id"]
+        return (await city_for(run_uid).open_case(run_id, [msg_id]))["case_id"]
     except CityRejectedError as e:
         if e.code != "MESSAGE_IN_CASE":
             raise
-        run = await city_client().get_run(run_id)  # an earlier attempt worked, but its answer was lost
+        run = await city_for(run_uid).get_run(run_id)  # an earlier attempt worked, but its answer was lost
         return next(c["case_id"] for c in run["cases"] if msg_id in c["message_ids"])
 
 
@@ -290,7 +314,7 @@ def _whole_taka(value: Any) -> int:
 async def _read_files(run_uid: str, run_id: str, case_id: str, files: List[Dict[str, Any]], info: str, at: str) -> None:
     for file in files:
         try:
-            pdf = await city_client().download_file(run_id, file["id"])
+            pdf = await city_for(run_uid).download_file(run_id, file["id"])
             facts = await analyze_pdf_attachment(run_uid, case_id, pdf, file.get("name", ""))
         except Exception as e:
             facts = {"doc_type": "UNREADABLE", "summary": f"Could not open the file ({type(e).__name__})"}
@@ -355,7 +379,7 @@ async def _finish_action(run_uid: str, run_id: str, action: Dict[str, Any], resu
     async with _lock("case", run_uid, case_id):
         now = store.one("SELECT status FROM actions WHERE run_uid = ? AND action_id = ?", run_uid, action["action_id"])
         if now and now["status"] in store.OPEN_ACTIONS:
-            await apply_result(CaseContext(city_client(), run_uid, run_id, case_id, at), action, result)
+            await apply_result(CaseContext(city_for(run_uid), run_uid, run_id, case_id, at), action, result)
 
 
 async def _on_transfer_seen(run_uid: str, ev: Dict[str, Any]) -> None:
@@ -381,7 +405,7 @@ async def _on_rule_change(run_uid: str, ev: Dict[str, Any]) -> None:
     store.run("UPDATE run_documents SET withdrawn = 1 WHERE run_uid = ? AND doc_id = ?", run_uid, withdrawn)
     policy = store.get_policy(run_uid, bank)
     if policy and document["issuer"] == bank:  # a bank's rules come only from that bank (CN-01)
-        pdf = await city_client().download_url(document["attachment"]["url"]) if document.get("attachment") else None
+        pdf = await city_for(run_uid).download_url(document["attachment"]["url"]) if document.get("attachment") else None
         extracted = await extract_freeze_rule(run_uid, document["title"], document.get("body") or "", pdf, policy.to_dict()["routes"])
         store.save_policy(run_uid, apply_rule_change(policy, withdrawn, document["id"], extracted))
         logger.info("Rule change at %s: %s replaces %s (read by AI: %s)", bank, document["id"], withdrawn, bool(extracted))
@@ -391,21 +415,21 @@ async def _on_rule_change(run_uid: str, ev: Dict[str, Any]) -> None:
             store.run("UPDATE freezes SET status = 'UNDER_REVIEW' WHERE run_uid = ? AND freeze_id = ?", run_uid, freeze_id)
             store.record_step(run_uid, freeze["case_id"], ev["at"], "RULE_CHANGE", f"{withdrawn} was replaced; {freeze_id} must be confirmed again",
                               basis_doc=document["id"])
-    await _advance_all(run_uid, ev["run_id"], ev["at"])
+    await advance_all(run_uid, ev["run_id"], ev["at"])
 
 
 # --- moving cases forward -------------------------------------------------------------------------------------------
 
 async def _advance(run_uid: str, run_id: str, case_id: str, at: str, final: bool = False) -> None:
     async with _lock("case", run_uid, case_id):
-        await advance_case(city_client(), run_uid, run_id, case_id, at, final)
+        await advance_case(city_for(run_uid), run_uid, run_id, case_id, at, final)
 
 
 def _waits_for_bank(run_uid: str, case_id: str) -> bool:
     return any(a["status"] == "PENDING" and a["action_type"] in case_flow.MONEY_ACTIONS for a in store.actions_of(run_uid, case_id))
 
 
-async def _advance_all(run_uid: str, run_id: str, at: str, final: bool = False, last_call: bool = False) -> None:
+async def advance_all(run_uid: str, run_id: str, at: str, final: bool = False, last_call: bool = False) -> None:
     case_ids = store.open_case_ids(run_uid)
     if final and not last_call:
         case_ids = [c for c in case_ids if not _waits_for_bank(run_uid, c)]
@@ -420,7 +444,7 @@ async def _collect_missed_results(run_uid: str, run_id: str, at: str) -> None:
         ready_at = json.loads(action["result_json"]).get("ready_at")
         if ready_at and datetime.fromisoformat(ready_at) + timedelta(minutes=1) > datetime.fromisoformat(at):
             continue
-        result = (await city_client().get_action(run_id, action["action_id"]))["result"]
+        result = (await city_for(run_uid).get_action(run_id, action["action_id"]))["result"]
         if result:
             await _finish_action(run_uid, run_id, action, result, at)
 
@@ -437,7 +461,7 @@ async def monitor_run(run_uid: str) -> None:
                 return
             pause = CHECK_EVERY
             try:
-                city_run = await city_client().get_run(run["run_id"])
+                city_run = await city_for(run_uid).get_run(run["run_id"])
                 if city_run["status"] == "ENDED":
                     return
                 at = city_run["at"]
@@ -447,7 +471,7 @@ async def monitor_run(run_uid: str) -> None:
                 to_last_call = remaining - max(LAST_CALL, LAST_CALL_SECONDS * per_second)
                 final, last_call = to_closing <= timedelta(0), to_last_call <= timedelta(0)
                 await _collect_missed_results(run_uid, run["run_id"], at)
-                await _advance_all(run_uid, run["run_id"], at, final, last_call)
+                await advance_all(run_uid, run["run_id"], at, final, last_call)
                 if last_call:
                     pause = timedelta(minutes=1)
                 elif final:
