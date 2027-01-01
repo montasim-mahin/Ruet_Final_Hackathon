@@ -290,6 +290,7 @@ async def evaluate_release_claim(
     frozen_payment: Optional[Dict[str, Any]],
     reported_stolen: bool,
     earlier_payments: List[Dict[str, Any]],
+    sim_just_changed: bool,
     corrections: List[Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
     """Returns None when the LLM can't answer, so that an outage is never recorded as a judgement."""
@@ -303,6 +304,8 @@ Account: {json.dumps({k: account_data[k] for k in shared if k in account_data})}
 The frozen payment: {json.dumps(frozen_payment)}
 Earlier payments from the same sender to this account: {json.dumps(earlier_payments, ensure_ascii=False)}
 Was that payment traced from a reported theft: {reported_stolen}
+The account's SIM was changed in the last 72 hours: {sim_just_changed}. If true, the phone proves nothing about who is writing,
+so rely only on what they know about the account. A SIM change alone is not a sign of fraud.
 Recent transfers: {json.dumps(transfers[:60], ensure_ascii=False)}
 
 Corrections by the bank's officers on earlier cases:

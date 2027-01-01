@@ -86,7 +86,7 @@ Each bank sees only what concerns it, and the server enforces this. For example,
 - [x] Transfer tracing across banks
 - [x] Bank document lookup and freeze requests
 - [x] Release, refusal and ordinary questions
-- [x] Recovery after a restart
+- [x] Recovery after a restart (tested by stopping the backend during `test-7` and `test-8` at 9 seconds a minute)
 - [x] Case records with steps, reasons, doubts and LLM cost
 - [x] Admin panel
 - [x] Bank portal with server-side access control

@@ -4,7 +4,7 @@ now, and sends only what is missing. Callers must hold the case's lock.
 """
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from . import assess, store
@@ -21,7 +21,9 @@ WATCH_MINUTES = 30
 MONEY_ACTIONS = ("REQUEST_FREEZE", "CONFIRM_FREEZE", "RELEASE_FREEZE")
 RENEW_AFTER_SHARE = 0.25  # renewing takes a bank some minutes, and a freeze may end earlier than its document says
 _TX_REF = re.compile(r"\bTX-\w+\b")
+_REPORT_AMOUNT = re.compile(r"(?:TX-\w+)? ?(\d+) ")  # how engine._read_files starts the text of a file
 _NEED_TO_QUESTION = {STATEMENT: "HOW_IT_HAPPENED", POLICE_REPORT: "POLICE_REPORT"}
+_SIM_IS_NEW = timedelta(hours=72)  # CN-02 4
 _BEFORE_FREEZING = "before it freezes"
 _NO_DOUBT = {"verdict": "THEFT", "receiver_is_honest": False, "reason": "Nothing in the records speaks against the report"}
 _CITY_ERRORS = (CityRejectedError, CityUnavailableError, CityUncertainError)
@@ -304,7 +306,7 @@ async def _watch(ctx: CaseContext, target: Target) -> None:
 
 def _evidence_for(ctx: CaseContext, account_id: str, tx_refs: List[str], trace_refs: List[str]) -> Evidence:
     statements = store.evidence_of(*ctx.key, "STATEMENT")
-    reports = [e for e in store.evidence_of(*ctx.key, "POLICE_REPORT") if _report_matches(e, trace_refs)]
+    reports = [e for e in store.evidence_of(*ctx.key, "POLICE_REPORT") if _report_matches(e, trace_refs, _amounts_in_records(ctx))]
     approvals = [a for a in ctx.actions("ESCALATE") if a["status"] == "APPROVED" and a["account_id"] == account_id]
     return Evidence(
         trace_ids=tx_refs,
@@ -316,10 +318,21 @@ def _evidence_for(ctx: CaseContext, account_id: str, tx_refs: List[str], trace_r
     )
 
 
-def _report_matches(report: Dict[str, Any], trace_refs: List[str]) -> bool:
-    """A police report about another transaction proves nothing here (NB-M03 1.3)."""
-    named = _TX_REF.findall(report["text"] or "")
-    return not named or any(ref in trace_refs for ref in named)
+def _report_matches(report: Dict[str, Any], trace_refs: List[str], amounts: List[int]) -> bool:
+    """A police report about another transaction or another amount proves nothing here (NB-M03 1.3)."""
+    text = report["text"] or ""
+    named = _TX_REF.findall(text)
+    if named and not any(ref in trace_refs for ref in named):
+        return False
+    stated = _REPORT_AMOUNT.match(text)
+    return not stated or not int(stated[1]) or int(stated[1]) in amounts
+
+
+def _amounts_in_records(ctx: CaseContext) -> List[int]:
+    """What a true report may state: one of the stolen payments, or all of them together."""
+    taken = [h["tainted_amount"] for h in store.rows(
+        "SELECT tainted_amount FROM stolen_ledger WHERE run_uid = ? AND case_id = ? AND hop = 1", *ctx.key)]
+    return [*taken, sum(taken)]
 
 
 async def _freeze_target(ctx: CaseContext, target: Target, trace: Trace) -> None:
@@ -540,7 +553,7 @@ async def _decide_release(ctx: CaseContext, account: Dict[str, Any], freeze: Dic
     told = "\n".join([first_message["text_summary"] if first_message else ""] + [s["text"] for s in statements])
 
     corrections = store.corrections_for(ctx.case()["caller_bank"])
-    decision = await evaluate_release_claim(*ctx.key, told, account, transfers, payment, reported, earlier, corrections)
+    decision = await evaluate_release_claim(*ctx.key, told, account, transfers, payment, reported, earlier, _sim_just_changed(account, ctx.at), corrections)
     if decision is None:
         store.mark_unsure(*ctx.key, "The explanation could not be checked: the AI is not available", "A working AI, or an officer's review")
         if final:
@@ -562,6 +575,11 @@ async def _decide_release(ctx: CaseContext, account: Dict[str, Any], freeze: Dic
     })
     if not sent and not any(a["status"] in store.OPEN_ACTIONS for a in ctx.actions("RELEASE_FREEZE")):
         await _refuse_release(ctx, account, f"{account['bank']} did not accept the release request.", None, evidence)
+
+
+def _sim_just_changed(account: Dict[str, Any], at: str) -> bool:
+    changed = account.get("sim_changed")
+    return bool(changed) and datetime.fromisoformat(at) - datetime.fromisoformat(changed) <= _SIM_IS_NEW
 
 
 async def _refuse_release(ctx: CaseContext, account: Dict[str, Any], reason: str, to_caller: Optional[str] = None, evidence: Optional[List[str]] = None) -> None:
