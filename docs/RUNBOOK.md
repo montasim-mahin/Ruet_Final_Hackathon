@@ -2,6 +2,25 @@
 
 Everything runs in one container: the event API (`/events`), the portal (`/`) and the database in the `golden-hour-data` volume. Run exactly one instance.
 
+## The live deployment
+
+It runs on Railway from the `Dockerfile`, as one instance, with a disk at `/data` for the records.
+
+| What | Address |
+|---|---|
+| Portal | `https://golden-hour-production-b3aa6565.up.railway.app` |
+| Event API | `https://golden-hour-production-b3aa6565.up.railway.app/events` |
+
+| Task | How, in the Railway project `golden-hour` |
+|---|---|
+| Stop | Service, Deployments, the menu of the active one, **Remove** |
+| Start again | The same menu of the latest deployment, **Redeploy** |
+| Restart | The same menu, **Restart** |
+| Switch to the Evaluator | Service, Variables: set `CITY_URL` and `CITY_KEY`, then **Deploy** |
+| New code | `railway up` in this folder |
+
+The rest of this page is for a computer or server of your own, with Docker.
+
 ## Start
 
 ```bash
